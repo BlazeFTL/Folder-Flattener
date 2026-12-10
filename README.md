@@ -7,7 +7,7 @@
 An Android app that walks a directory and flattens folders that only contain a single nested subfolder or a single file, removing pointless folder-in-folder-in-folder structures.
 
 ![Platform](https://img.shields.io/badge/platform-Android-3DDC84?logo=android&logoColor=white)
-![Min%20SDK](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
+![Min%20SDK](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
@@ -58,7 +58,7 @@ Head to [**Releases**](../../releases/latest) and download the latest `.apk`.
 
 ## 📋 Requirements
 
-- Android 8.0+
+- Android 7.0+
 
 <br>
 
@@ -67,6 +67,20 @@ Head to [**Releases**](../../releases/latest) and download the latest `.apk`.
 1. Open the app
 2. Tap **Run**
 3. Review the log output for moved/flattened entries
+
+<br>
+
+## 🛠 Build
+
+Actions → **Build APK** → **Run workflow**:
+
+| Option | Effect |
+|---|---|
+| Create GitHub release | Tags `vX.Y.Z`, attaches the APK, adds an auto-generated changelog |
+| Bump version | `1.0.0` → `1.0.9` → `1.1.0` → … (stored in `version.properties`) |
+| Reduce APK size | R8, resource shrinking, images to WebP |
+
+Every APK is signed with `ci.keystore`, so builds install over each other.
 
 <br>
 

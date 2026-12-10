@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -72,13 +73,25 @@ import com.example.ui.theme.BoldTerminalNeon
 import kotlinx.coroutines.launch
 import java.io.File
 
+data class PickerPalette(
+    val primary: Color,
+    val background: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val surfaceVar: Color,
+    val border: Color
+)
+
 class MainActivity : ComponentActivity() {
 
     private val viewModel: FolderViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             MyApplicationTheme {
                 MainScreen(
@@ -111,9 +124,8 @@ fun MainScreen(
     val isRunning by viewModel.isRunning.collectAsStateWithLifecycle()
     val progress by viewModel.progress.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
-    val actions by viewModel.actions.collectAsStateWithLifecycle()
     val summary by viewModel.summary.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
+    val runIsPreview by viewModel.runIsPreview.collectAsStateWithLifecycle()
     val currentTheme by viewModel.currentTheme.collectAsStateWithLifecycle()
     val showSystemPicker by viewModel.showSystemPicker.collectAsStateWithLifecycle()
 
@@ -237,31 +249,6 @@ fun MainScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showInternalFolderPicker by remember { mutableStateOf(false) }
 
-    var isValidDirectory by remember { mutableStateOf(false) }
-    val childrenDirs = remember { mutableStateListOf<File>() }
-
-    LaunchedEffect(targetPath) {
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                val d = File(targetPath)
-                val valid = d.exists() && d.isDirectory
-                val subdirs = if (valid) {
-                    d.listFiles { f -> f.isDirectory }
-                        ?.sortedBy { it.name.lowercase() } ?: emptyList()
-                } else {
-                    emptyList()
-                }
-                valid to subdirs
-            } catch (e: Exception) {
-                false to emptyList<File>()
-            }
-        }.let { (valid, subdirs) ->
-            isValidDirectory = valid
-            childrenDirs.clear()
-            childrenDirs.addAll(subdirs)
-        }
-    }
-
     // Scroll automatically to end of terminal logs when new logs are added
     LaunchedEffect(logs.size) {
         if (logs.isNotEmpty()) {
@@ -286,8 +273,7 @@ fun MainScreen(
                 viewModel.setTargetPath(resolvedPath)
                 Toast.makeText(context, "Resolved path: $resolvedPath", Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(context, "Could not resolve absolute folder path", Toast.LENGTH_LONG).show()
-                viewModel.setTargetPath(uri.toString())
+                Toast.makeText(context, "Could not resolve this folder to a path. Use Select Folder instead.", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -566,8 +552,11 @@ fun MainScreen(
                                         }
                                         context.startActivity(intent)
                                     } catch (e: Exception) {
-                                        val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                                        context.startActivity(intent)
+                                        try {
+                                            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                                        } catch (e2: Exception) {
+                                            Toast.makeText(context, "Open Settings > Apps > Folder Flattener > Permissions and allow All files access.", Toast.LENGTH_LONG).show()
+                                        }
                                     }
                                 } else {
                                     permissionLauncher.launch(
@@ -983,7 +972,7 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = if (isDryRun) "Preview Results (No files modified)" else "Results",
+                            text = if (runIsPreview) "Preview Results (No files modified)" else "Results",
                             style = MaterialTheme.typography.titleMedium.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = BoldTextPrimary
@@ -1000,7 +989,7 @@ fun MainScreen(
                                         .background(BoldActivePurple, RoundedCornerShape(20.dp))
                                         .padding(16.dp)
                                 ) {
-                                    Text(if (isDryRun) "SCANNED" else "PROCESSED", fontSize = 10.sp, color = BoldTextAmethyst, fontWeight = FontWeight.Bold)
+                                    Text(if (runIsPreview) "SCANNED" else "PROCESSED", fontSize = 10.sp, color = BoldTextAmethyst, fontWeight = FontWeight.Bold)
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         sum.foldersProcessed.toString(),
@@ -1019,7 +1008,7 @@ fun MainScreen(
                                         .background(BoldSoftBlue, RoundedCornerShape(20.dp))
                                         .padding(16.dp)
                                 ) {
-                                    Text(if (isDryRun) "TO UNNEST" else "UNNESTED", fontSize = 10.sp, color = BoldTextNavy, fontWeight = FontWeight.Bold)
+                                    Text(if (runIsPreview) "TO UNNEST" else "UNNESTED", fontSize = 10.sp, color = BoldTextNavy, fontWeight = FontWeight.Bold)
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         sum.foldersFlattened.toString(),
@@ -1040,7 +1029,7 @@ fun MainScreen(
                                         .background(Color(0xFFE8DEF8), RoundedCornerShape(20.dp))
                                         .padding(16.dp)
                                 ) {
-                                    Text(if (isDryRun) "FILES TO MOVE" else "FILES MOVED UP", fontSize = 10.sp, color = BoldTextAmethyst, fontWeight = FontWeight.Bold)
+                                    Text(if (runIsPreview) "FILES TO MOVE" else "FILES MOVED UP", fontSize = 10.sp, color = BoldTextAmethyst, fontWeight = FontWeight.Bold)
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         sum.filesPromoted.toString(),
@@ -1060,7 +1049,7 @@ fun MainScreen(
                                         .border(1.dp, BoldBorder, RoundedCornerShape(20.dp))
                                         .padding(16.dp)
                                 ) {
-                                    Text(if (isDryRun) "FOLDERS TO DELETE" else "FOLDERS DELETED", fontSize = 10.sp, color = BoldTextSecondary, fontWeight = FontWeight.Bold)
+                                    Text(if (runIsPreview) "FOLDERS TO DELETE" else "FOLDERS DELETED", fontSize = 10.sp, color = BoldTextSecondary, fontWeight = FontWeight.Bold)
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         sum.foldersDeleted.toString(),
@@ -1118,7 +1107,7 @@ fun MainScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (isDryRun && logs.isNotEmpty()) {
+                            if (runIsPreview && logs.isNotEmpty()) {
                                 Surface(
                                     color = BoldActivePurple,
                                     shape = RoundedCornerShape(8.dp),
@@ -1285,6 +1274,7 @@ fun MainScreen(
     ) {
         FolderPickerSelectionDialog(
             initialPath = targetPath,
+            palette = PickerPalette(BoldPrimary, BoldBackground, BoldTextPrimary, BoldTextSecondary, BoldSurfaceVar, BoldBorder),
             onDismiss = { showInternalFolderPicker = false },
             onFolderSelected = { selectedPath ->
                 viewModel.setTargetPath(selectedPath)
@@ -1294,105 +1284,61 @@ fun MainScreen(
     }
 }
 
-// Helper methods to resolve DocumentTree Android Document URIs to clean absolute paths
-fun getPathFromTreeUri(context: Context, uri: Uri): String? {
-    val uriString = uri.toString()
-    if (uri.authority == "com.android.providers.downloads.documents") {
-        val documentId = try {
-            if (android.provider.DocumentsContract.isTreeUri(uri)) {
-                android.provider.DocumentsContract.getTreeDocumentId(uri)
-            } else {
-                android.provider.DocumentsContract.getDocumentId(uri)
-            }
-        } catch (e: Exception) {
-            ""
-        }
-        if (documentId.startsWith("raw:")) {
-            return documentId.substring(4)
-        }
-        if (documentId.startsWith("msf:") || documentId == "downloads" || documentId.isBlank()) {
-            return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
-        }
-        val split = documentId.split(":")
-        if (split.size >= 2) {
-            val relativePath = split[1]
-            return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath + "/" + relativePath
-        }
-        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
-    }
-    if (uriString.startsWith("content://com.android.providers.externalstorage.documents/tree/")) {
-        val treeId = Uri.decode(uriString.substringAfter("/tree/").substringBefore("/document/"))
-        val split = treeId.split(":")
-        if (split.size >= 2) {
-            val type = split[0]
-            val relativePath = split[1]
-            if (type.equals("primary", ignoreCase = true)) {
-                return Environment.getExternalStorageDirectory().absolutePath + "/" + relativePath
-            } else {
-                return "/storage/$type/$relativePath"
-            }
-        } else if (split.size == 1) {
-            val type = split[0]
-            if (type.equals("primary", ignoreCase = true)) {
-                return Environment.getExternalStorageDirectory().absolutePath
-            }
-        }
-    }
-    return getPathFromDocUri(context, uri)
+private fun pickerParent(path: String): String {
+    if (path == "/storage/emulated/0") return "/storage"
+    val parent = File(path).parentFile?.absolutePath
+    return if (parent != null && parent.startsWith("/storage") && parent != "/storage/emulated") parent else "/storage"
 }
 
-fun getPathFromDocUri(context: Context, uri: Uri): String? {
-    if (uri.scheme == "file") {
-        return uri.path
+// Resolves a SAF tree URI to an absolute path, or null when it cannot be resolved exactly.
+fun getPathFromTreeUri(context: Context, uri: Uri): String? {
+    val documentId = try {
+        android.provider.DocumentsContract.getTreeDocumentId(uri)
+    } catch (e: Exception) {
+        return null
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-        val docId = try {
-            if (android.provider.DocumentsContract.isTreeUri(uri)) {
-                android.provider.DocumentsContract.getTreeDocumentId(uri)
-            } else {
-                android.provider.DocumentsContract.getDocumentId(uri)
-            }
-        } catch (e: Exception) {
-            return null
+    val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+    return when (uri.authority) {
+        "com.android.providers.downloads.documents" -> when {
+            documentId.startsWith("raw:") -> documentId.substring(4)
+            documentId == "downloads" -> downloads
+            else -> null
         }
-        val split = docId.split(":")
-        val type = split.getOrNull(0)
-        val relativePath = split.getOrNull(1)
-
-        if ("primary".equals(type, ignoreCase = true)) {
-            val baseDir = Environment.getExternalStorageDirectory().absolutePath
-            return if (relativePath != null) {
-                "$baseDir/$relativePath"
+        "com.android.externalstorage.documents" -> {
+            val split = documentId.split(":", limit = 2)
+            val volume = split[0]
+            val relative = split.getOrNull(1).orEmpty()
+            val base = if (volume.equals("primary", ignoreCase = true)) {
+                Environment.getExternalStorageDirectory().absolutePath
             } else {
-                baseDir
+                "/storage/$volume"
             }
-        } else {
-            if (type != null && relativePath != null) {
-                return "/storage/$type/$relativePath"
-            }
+            if (relative.isEmpty()) base else "$base/$relative"
         }
+        else -> null
     }
-    return null
 }
 
 @Composable
 fun FolderPickerSelectionDialog(
     initialPath: String,
+    palette: PickerPalette,
     onDismiss: () -> Unit,
     onFolderSelected: (String) -> Unit
 ) {
+    val BoldPrimary = palette.primary
+    val BoldBackground = palette.background
+    val BoldTextPrimary = palette.textPrimary
+    val BoldTextSecondary = palette.textSecondary
+    val BoldSurfaceVar = palette.surfaceVar
+    val BoldBorder = palette.border
     val context = LocalContext.current
     var currentPath by remember { mutableStateOf(if (initialPath.isNotBlank() && File(initialPath).exists()) initialPath else "/storage/emulated/0") }
     
     val canGoBack = currentPath != "/storage" && currentPath != "/"
     androidx.activity.compose.BackHandler(enabled = true) {
         if (canGoBack) {
-            val parent = File(currentPath).parentFile
-            if (parent != null) {
-                currentPath = parent.absolutePath
-            } else {
-                onDismiss()
-            }
+            currentPath = pickerParent(currentPath)
         } else {
             onDismiss()
         }
@@ -1547,18 +1493,7 @@ fun FolderPickerSelectionDialog(
                 ) {
                     if (currentPath != "/storage" && currentPath != "/") {
                         IconButton(
-                            onClick = {
-                                if (currentPath == "/storage/emulated/0") {
-                                    currentPath = "/storage"
-                                } else {
-                                    val parent = File(currentPath).parentFile
-                                    if (parent != null && parent.absolutePath.startsWith("/storage")) {
-                                        currentPath = parent.absolutePath
-                                    } else {
-                                        currentPath = "/storage"
-                                    }
-                                }
-                            },
+                            onClick = { currentPath = pickerParent(currentPath) },
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(CircleShape)
@@ -1718,7 +1653,8 @@ fun FolderPickerSelectionDialog(
                         onFolderSelected(currentPath)
                         onDismiss()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = BoldPrimary),
+                    enabled = canGoBack,
+                    colors = ButtonDefaults.buttonColors(containerColor = BoldPrimary, disabledContainerColor = BoldBorder),
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.weight(1.5f),
                     contentPadding = PaddingValues(vertical = 10.dp)

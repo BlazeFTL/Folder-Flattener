@@ -1,6 +1,7 @@
 package com.example
 
 import java.io.File
+import java.io.IOException
 
 enum class ActionType {
     FLATTEN_SUBFOLDER,
@@ -28,6 +29,49 @@ data class UntangleSummary(
 
 object UntanglerEngine {
 
+    private class Counters {
+        var flattened = 0
+        var promoted = 0
+        var deleted = 0
+    }
+
+    private val protectedExact = setOf(
+        "/storage", "/storage/emulated", "/storage/self", "/storage/self/primary",
+        "/sdcard", "/mnt", "/mnt/sdcard", "/mnt/media_rw"
+    )
+    private val protectedPrefixes = listOf("/data", "/system", "/vendor", "/proc", "/sys", "/dev", "/etc")
+    private val storageRootRegex = Regex("^/storage/(emulated/\\d+|[A-Za-z0-9-]+)$")
+    private val androidDirRegex = Regex("^/storage/(emulated/\\d+|[A-Za-z0-9-]+)/Android(/.*)?$")
+
+    fun isProtectedTarget(root: File): Boolean {
+        val path = try {
+            root.canonicalPath
+        } catch (e: IOException) {
+            root.absolutePath
+        }.trimEnd('/')
+        if (path.isEmpty()) return true
+        if (path in protectedExact) return true
+        if (protectedPrefixes.any { path == it || path.startsWith("$it/") }) return true
+        if (storageRootRegex.matches(path)) return true
+        if (androidDirRegex.matches(path)) return true
+        return false
+    }
+
+    fun isSymlink(f: File): Boolean {
+        return try {
+            val parent = f.parentFile
+            val canon = if (parent == null) f else File(parent.canonicalFile, f.name)
+            canon.canonicalFile != canon.absoluteFile
+        } catch (e: IOException) {
+            true
+        }
+    }
+
+    private fun splitName(name: String): Pair<String, String> {
+        val dot = name.lastIndexOf('.')
+        return if (dot <= 0) name to "" else name.substring(0, dot) to name.substring(dot)
+    }
+
     /**
      * Finds a unique filename in [parentDir] if [name] already exists, using numeric suffixing (e.g. file_1.mp4)
      */
@@ -35,25 +79,43 @@ object UntanglerEngine {
         var candidate = File(parentDir, name)
         if (!candidate.exists()) return candidate
 
-        val baseName = candidate.nameWithoutExtension
-        val extension = candidate.extension
-        val extStr = if (extension.isNotEmpty()) ".$extension" else ""
-
+        val (base, ext) = splitName(name)
         var counter = 1
         while (candidate.exists()) {
-            candidate = File(parentDir, "${baseName}_$counter$extStr")
+            candidate = File(parentDir, "${base}_$counter$ext")
             counter++
         }
         return candidate
     }
 
+    private fun reserveUniqueName(taken: MutableSet<String>, name: String): String {
+        var candidate = name
+        if (taken.contains(candidate.lowercase())) {
+            val (base, ext) = splitName(name)
+            var counter = 1
+            while (taken.contains(candidate.lowercase())) {
+                candidate = "${base}_$counter$ext"
+                counter++
+            }
+        }
+        taken.add(candidate.lowercase())
+        return candidate
+    }
+
+    private fun isHidden(f: File) = f.name.startsWith(".")
+
+    private fun visibleSubDirs(dir: File): List<File> =
+        (dir.listFiles() ?: emptyArray())
+            .filter { it.isDirectory && !isHidden(it) && !isSymlink(it) }
+            .sortedBy { it.name.lowercase() }
+
     private fun getAllFilesRecursively(dir: File): List<File> {
         val result = mutableListOf<File>()
-        val files = dir.listFiles() ?: return result
-        for (f in files) {
-            if (f.name.startsWith(".")) continue
+        val children = (dir.listFiles() ?: return result).sortedBy { it.name.lowercase() }
+        for (f in children) {
+            if (isHidden(f)) continue
             if (f.isDirectory) {
-                result.addAll(getAllFilesRecursively(f))
+                if (!isSymlink(f)) result.addAll(getAllFilesRecursively(f))
             } else if (f.isFile) {
                 result.add(f)
             }
@@ -63,15 +125,29 @@ object UntanglerEngine {
 
     private fun getSubdirectoriesBottomUp(dir: File): List<File> {
         val result = mutableListOf<File>()
-        val files = dir.listFiles() ?: return result
-        for (f in files) {
-            if (f.name.startsWith(".")) continue
-            if (f.isDirectory) {
-                result.addAll(getSubdirectoriesBottomUp(f))
-                result.add(f)
-            }
+        for (sub in visibleSubDirs(dir)) {
+            result.addAll(getSubdirectoriesBottomUp(sub))
+            result.add(sub)
         }
         return result
+    }
+
+    /** Preview helper: adds [dir] to [out] (bottom-up) when it would be empty after all its files move out. */
+    private fun collectDeletableBottomUp(dir: File, out: MutableList<File>): Boolean {
+        val children = dir.listFiles() ?: return false
+        var empty = true
+        for (c in children.sortedBy { it.name.lowercase() }) {
+            when {
+                isHidden(c) -> empty = false
+                c.isDirectory -> {
+                    if (isSymlink(c) || !collectDeletableBottomUp(c, out)) empty = false
+                }
+                c.isFile -> Unit
+                else -> empty = false
+            }
+        }
+        if (empty) out.add(dir)
+        return empty
     }
 
     /**
@@ -92,25 +168,22 @@ object UntanglerEngine {
             onLog?.invoke(msg)
         }
 
+        fun fail(msg: String): UntangleSummary {
+            recordLog(msg)
+            return UntangleSummary(0, 0, 0, 0, emptyList(), logs)
+        }
+
         recordLog("Initial Directory: ${rootDir.absolutePath}")
-        
-        // Ensure root directory exists and is valid
+
         try {
-            if (!rootDir.exists()) {
-                recordLog("❌ ERROR: Target path does not exist!")
-                return UntangleSummary(0, 0, 0, 0, emptyList(), logs)
-            }
-            if (!rootDir.isDirectory) {
-                recordLog("❌ ERROR: Target path is a file, not a directory!")
-                return UntangleSummary(0, 0, 0, 0, emptyList(), logs)
-            }
-            if (!rootDir.canRead()) {
-                recordLog("❌ ERROR: Permission denied. Cannot read directory!")
-                return UntangleSummary(0, 0, 0, 0, emptyList(), logs)
+            if (!rootDir.exists()) return fail("❌ ERROR: Target path does not exist!")
+            if (!rootDir.isDirectory) return fail("❌ ERROR: Target path is a file, not a directory!")
+            if (!rootDir.canRead()) return fail("❌ ERROR: Permission denied. Cannot read directory!")
+            if (isProtectedTarget(rootDir)) {
+                return fail("❌ ERROR: Refusing to run on a storage root or system folder. Pick a subfolder such as Download.")
             }
         } catch (e: Exception) {
-            recordLog("❌ ERROR checking root directory: ${e.localizedMessage ?: "Unknown error"}")
-            return UntangleSummary(0, 0, 0, 0, emptyList(), logs)
+            return fail("❌ ERROR checking root directory: ${e.localizedMessage ?: "Unknown error"}")
         }
 
         if (isDryRun) {
@@ -119,233 +192,290 @@ object UntanglerEngine {
             recordLog("⚡ LIVE MODE ACTIVE — Moving files and organizing folders...")
         }
 
-        // Get all top-level directories under root, ignoring hidden ones
-        val dList = try {
-            rootDir.listFiles { file -> file.isDirectory && !file.name.startsWith(".") } ?: emptyArray()
+        val listed = try {
+            rootDir.listFiles()
         } catch (e: Exception) {
-            recordLog("❌ ERROR: Failed to list directories in ${rootDir.name} due to security constraints. (${e.localizedMessage})")
-            return UntangleSummary(0, 0, 0, 0, emptyList(), logs)
+            return fail("❌ ERROR: Failed to list directories in ${rootDir.name} due to security constraints. (${e.localizedMessage})")
         }
-        
+        if (listed == null) {
+            return fail("❌ ERROR: Could not list '${rootDir.name}'. Check storage permission.")
+        }
+
+        val dList = listed
+            .filter { it.isDirectory && !isHidden(it) && !isSymlink(it) }
+            .sortedBy { it.name.lowercase() }
+
         val totalFolders = dList.size
         recordLog("Found $totalFolders subdirectories to inspect in ${rootDir.name}.")
 
+        val counters = Counters()
+        val rootTaken = listed.map { it.name.lowercase() }.toMutableSet()
         var foldersProcessed = 0
-        var foldersFlattened = 0
-        var filesPromoted = 0
-        var foldersDeleted = 0
 
         for (d in dList) {
             foldersProcessed++
             onProgress?.invoke(foldersProcessed, totalFolders, d.name)
-
-            // Check if directory can be read
-            if (!d.canRead()) {
-                recordLog("  ❌ Failed to inspect '${d.name}': Permission denied (Unreadable)")
-                continue
-            }
-
-            // 1. Identify direct subdirectories inside d (ignoring hidden)
-            val directSubDirs = try {
-                d.listFiles { file -> file.isDirectory && !file.name.startsWith(".") } ?: emptyArray()
+            try {
+                processFolder(d, rootDir, isDryRun, rootTaken, actions, counters, ::recordLog)
             } catch (e: Exception) {
-                emptyArray()
-            }
-
-            if (directSubDirs.isNotEmpty()) {
-                // Collect all files inside subfolders at any depth
-                val subfolderFiles = mutableListOf<File>()
-                for (subDir in directSubDirs) {
-                    subfolderFiles.addAll(getAllFilesRecursively(subDir))
-                }
-
-                // Unnest all subfolder files up into d
-                for (fileItem in subfolderFiles) {
-                    val destination = File(d, fileItem.name)
-                    actions.add(
-                        UntangleAction(
-                            type = ActionType.FLATTEN_SUBFOLDER,
-                            sourcePath = fileItem.absolutePath,
-                            destPath = destination.absolutePath,
-                            folderName = d.name,
-                            description = "Unnest '${fileItem.name}' into parent folder '${d.name}/'"
-                        )
-                    )
-
-                    if (!isDryRun) {
-                        try {
-                            if (!fileItem.canRead() || !d.canWrite()) {
-                                recordLog("  ❌ Failed to move '${fileItem.name}': Access denied")
-                                continue
-                            }
-                            val uniqueDest = findUniqueFile(d, fileItem.name)
-                            if (fileItem.renameTo(uniqueDest)) {
-                                recordLog("  ✔ Successfully unnested subfolder file: ${fileItem.name} into ${d.name}")
-                            } else {
-                                recordLog("  ❌ Failed to move '${fileItem.name}': Rename failed")
-                            }
-                        } catch (e: Exception) {
-                            recordLog("  ❌ Error moving '${fileItem.name}': ${e.localizedMessage}")
-                        }
-                    } else {
-                        recordLog("  ⏩ [Preview] Would unnest file '${fileItem.name}' into ${d.name}/")
-                    }
-                }
-
-                // Delete all empty subfolders bottom-up
-                val subDirsBottomUp = mutableListOf<File>()
-                for (subDir in directSubDirs) {
-                    subDirsBottomUp.addAll(getSubdirectoriesBottomUp(subDir))
-                    subDirsBottomUp.add(subDir)
-                }
-
-                for (subDir in subDirsBottomUp) {
-                    actions.add(
-                        UntangleAction(
-                            type = ActionType.DELETE_EMPTY_FOLDER,
-                            sourcePath = subDir.absolutePath,
-                            destPath = "",
-                            folderName = d.name,
-                            description = "Delete empty subfolder: ${subDir.name}"
-                        )
-                    )
-
-                    if (!isDryRun) {
-                        try {
-                            if (subDir.delete()) {
-                                recordLog("  🗑 Deleted empty subfolder '${subDir.name}'")
-                                foldersFlattened++
-                            } else {
-                                recordLog("  ⚠ Could not delete subfolder '${subDir.name}'")
-                            }
-                        } catch (e: Exception) {
-                            recordLog("  ⚠ Error deleting subfolder '${subDir.name}': ${e.localizedMessage}")
-                        }
-                    } else {
-                        foldersFlattened++
-                        recordLog("  ⏩ [Preview] Would delete empty subfolder '${subDir.name}'")
-                    }
-                }
-            }
-
-            // 2. Check d's contents after unnesting subfolders
-            val currentContents: List<File> = if (!isDryRun) {
-                try {
-                    d.listFiles()?.filter { !it.name.startsWith(".") } ?: emptyList()
-                } catch (e: Exception) {
-                    emptyList()
-                }
-            } else {
-                val directFiles = try {
-                    d.listFiles()?.filter { !it.name.startsWith(".") && it.isFile } ?: emptyList()
-                } catch (e: Exception) {
-                    emptyList()
-                }
-                val subFiles = mutableListOf<File>()
-                for (subDir in directSubDirs) {
-                    subFiles.addAll(getAllFilesRecursively(subDir))
-                }
-                directFiles + subFiles
-            }
-
-            if (currentContents.size == 1 && currentContents[0].isFile) {
-                val singleItem = currentContents[0]
-                val finalDest = File(rootDir, singleItem.name)
-                actions.add(
-                    UntangleAction(
-                        type = ActionType.PROMOTE_SINGLE_FILE,
-                        sourcePath = singleItem.absolutePath,
-                        destPath = finalDest.absolutePath,
-                        folderName = d.name,
-                        description = "Move single file '${singleItem.name}' up to root folder '${rootDir.name}/'"
-                    )
-                )
-
-                if (!isDryRun) {
-                    try {
-                        if (!singleItem.canRead() || !rootDir.canWrite()) {
-                            recordLog("  ❌ Failed to move file '${singleItem.name}': Access denied")
-                            continue
-                        }
-                        val uniqueDest = findUniqueFile(rootDir, singleItem.name)
-                        if (singleItem.renameTo(uniqueDest)) {
-                            recordLog("  ✨ Successfully moved single file: ${singleItem.name} up to root directory")
-
-                            actions.add(
-                                UntangleAction(
-                                    type = ActionType.DELETE_EMPTY_FOLDER,
-                                    sourcePath = d.absolutePath,
-                                    destPath = "",
-                                    folderName = d.name,
-                                    description = "Delete empty container directory: ${d.name}"
-                                )
-                            )
-                            try {
-                                if (d.delete()) {
-                                    recordLog("  🗑 Deleted empty parent container '${d.name}'")
-                                    foldersDeleted++
-                                } else {
-                                    recordLog("  ⚠ Could not delete empty parent container '${d.name}'")
-                                }
-                            } catch (ex: Exception) {
-                                recordLog("  ⚠ Error deleting parent container '${d.name}': ${ex.localizedMessage}")
-                            }
-                            filesPromoted++
-                        } else {
-                            recordLog("  ❌ Failed to promote file '${singleItem.name}'")
-                        }
-                    } catch (e: Exception) {
-                        recordLog("  ❌ Error promoting file '${singleItem.name}': ${e.localizedMessage}")
-                    }
-                } else {
-                    recordLog("  ⏩ [Preview] Would move single file '${singleItem.name}' up to root directory")
-                    recordLog("  ⏩ [Preview] Would delete redundant parent container '${d.name}'")
-                    filesPromoted++
-                    foldersDeleted++
-                }
-            } else if (currentContents.isEmpty()) {
-                actions.add(
-                    UntangleAction(
-                        type = ActionType.DELETE_EMPTY_FOLDER,
-                        sourcePath = d.absolutePath,
-                        destPath = "",
-                        folderName = d.name,
-                        description = "Delete redundant empty folder: ${d.name}"
-                    )
-                )
-                if (!isDryRun) {
-                    try {
-                        if (d.delete()) {
-                            recordLog("  🗑 Deleted empty folder '${d.name}'")
-                            foldersDeleted++
-                        } else {
-                            recordLog("  ⚠ Could not delete empty folder '${d.name}'")
-                        }
-                    } catch (e: Exception) {
-                        recordLog("  ⚠ Error deleting folder '${d.name}': ${e.localizedMessage}")
-                    }
-                } else {
-                    recordLog("  ⏩ [Preview] Would delete redundant empty folder '${d.name}'")
-                    foldersDeleted++
-                }
+                recordLog("  ❌ Error processing '${d.name}': ${e.localizedMessage ?: e.javaClass.simpleName}")
             }
         }
 
         if (isDryRun) {
             recordLog("✨ Safe Preview Complete: 0 files modified on disk.")
-            recordLog("   Calculated candidates: $filesPromoted files to promote, $foldersDeleted folders to delete.")
+            recordLog("   Calculated candidates: ${counters.promoted} files to promote, ${counters.deleted} folders to delete.")
         } else {
             recordLog("✨ Clean Sweep Complete! Successfully processed $foldersProcessed folders.")
-            recordLog("   Moved $filesPromoted files and deleted $foldersDeleted folders.")
+            recordLog("   Moved ${counters.promoted} files and deleted ${counters.deleted} folders.")
         }
 
         return UntangleSummary(
             foldersProcessed = foldersProcessed,
-            foldersFlattened = foldersFlattened,
-            filesPromoted = filesPromoted,
-            foldersDeleted = foldersDeleted,
+            foldersFlattened = counters.flattened,
+            filesPromoted = counters.promoted,
+            foldersDeleted = counters.deleted,
             actions = actions,
             logs = logs
         )
+    }
+
+    private fun processFolder(
+        d: File,
+        rootDir: File,
+        isDryRun: Boolean,
+        rootTaken: MutableSet<String>,
+        actions: MutableList<UntangleAction>,
+        c: Counters,
+        log: (String) -> Unit
+    ) {
+        if (!d.canRead()) {
+            log("  ❌ Failed to inspect '${d.name}': Permission denied (Unreadable)")
+            return
+        }
+
+        val entries = d.listFiles()
+        if (entries == null) {
+            log("  ❌ Failed to inspect '${d.name}': Could not list contents")
+            return
+        }
+
+        val hasHidden = entries.any { isHidden(it) }
+        val subDirs = visibleSubDirs(d)
+        val dirTaken = entries.map { it.name.lowercase() }.toMutableSet()
+
+        var previewFileCount = entries.count { it.isFile && !isHidden(it) }
+        var previewOtherCount = entries.count { !isHidden(it) && !it.isFile && !(it.isDirectory && it in subDirs) }
+        var previewSingleName: String? = entries.firstOrNull { it.isFile && !isHidden(it) }?.name
+
+        if (subDirs.isNotEmpty()) {
+            val subfolderFiles = mutableListOf<File>()
+            for (subDir in subDirs) subfolderFiles.addAll(getAllFilesRecursively(subDir))
+
+            for (fileItem in subfolderFiles) {
+                if (isDryRun) {
+                    val landed = reserveUniqueName(dirTaken, fileItem.name)
+                    previewFileCount++
+                    previewSingleName = landed
+                    actions.add(
+                        UntangleAction(
+                            ActionType.FLATTEN_SUBFOLDER,
+                            fileItem.absolutePath,
+                            File(d, landed).absolutePath,
+                            d.name,
+                            "Unnest '${fileItem.name}' into parent folder '${d.name}/'"
+                        )
+                    )
+                    log("  ⏩ [Preview] Would unnest file '${fileItem.name}' into ${d.name}/")
+                } else {
+                    try {
+                        if (!fileItem.canRead() || !d.canWrite()) {
+                            log("  ❌ Failed to move '${fileItem.name}': Access denied")
+                            continue
+                        }
+                        val uniqueDest = findUniqueFile(d, fileItem.name)
+                        actions.add(
+                            UntangleAction(
+                                ActionType.FLATTEN_SUBFOLDER,
+                                fileItem.absolutePath,
+                                uniqueDest.absolutePath,
+                                d.name,
+                                "Unnest '${fileItem.name}' into parent folder '${d.name}/'"
+                            )
+                        )
+                        if (fileItem.renameTo(uniqueDest)) {
+                            log("  ✔ Successfully unnested subfolder file: ${fileItem.name} into ${d.name}")
+                        } else {
+                            log("  ❌ Failed to move '${fileItem.name}': Rename failed")
+                        }
+                    } catch (e: Exception) {
+                        log("  ❌ Error moving '${fileItem.name}': ${e.localizedMessage}")
+                    }
+                }
+            }
+
+            if (isDryRun) {
+                val deletable = mutableListOf<File>()
+                for (subDir in subDirs) {
+                    if (!collectDeletableBottomUp(subDir, deletable)) previewOtherCount++
+                }
+                for (sub in deletable) {
+                    actions.add(
+                        UntangleAction(
+                            ActionType.DELETE_EMPTY_FOLDER,
+                            sub.absolutePath,
+                            "",
+                            d.name,
+                            "Delete empty subfolder: ${sub.name}"
+                        )
+                    )
+                    c.flattened++
+                    log("  ⏩ [Preview] Would delete empty subfolder '${sub.name}'")
+                }
+            } else {
+                val bottomUp = mutableListOf<File>()
+                for (subDir in subDirs) {
+                    bottomUp.addAll(getSubdirectoriesBottomUp(subDir))
+                    bottomUp.add(subDir)
+                }
+                for (subDir in bottomUp) {
+                    actions.add(
+                        UntangleAction(
+                            ActionType.DELETE_EMPTY_FOLDER,
+                            subDir.absolutePath,
+                            "",
+                            d.name,
+                            "Delete empty subfolder: ${subDir.name}"
+                        )
+                    )
+                    try {
+                        if (subDir.delete()) {
+                            log("  🗑 Deleted empty subfolder '${subDir.name}'")
+                            c.flattened++
+                        } else {
+                            log("  ⚠ Could not delete subfolder '${subDir.name}'")
+                        }
+                    } catch (e: Exception) {
+                        log("  ⚠ Error deleting subfolder '${subDir.name}': ${e.localizedMessage}")
+                    }
+                }
+            }
+        }
+
+        val liveRemaining: List<File>? = if (isDryRun) null else {
+            (d.listFiles() ?: emptyArray()).filter { !isHidden(it) }
+        }
+        val fileCount = liveRemaining?.count { it.isFile } ?: previewFileCount
+        val otherCount = liveRemaining?.count { !it.isFile } ?: previewOtherCount
+
+        if (fileCount == 1 && otherCount == 0) {
+            val singleItem: File? = liveRemaining?.first { it.isFile }
+            val singleName = singleItem?.name ?: previewSingleName ?: return
+
+            if (isDryRun) {
+                val landed = reserveUniqueName(rootTaken, singleName)
+                actions.add(
+                    UntangleAction(
+                        ActionType.PROMOTE_SINGLE_FILE,
+                        File(d, singleName).absolutePath,
+                        File(rootDir, landed).absolutePath,
+                        d.name,
+                        "Move single file '$singleName' up to root folder '${rootDir.name}/'"
+                    )
+                )
+                log("  ⏩ [Preview] Would move single file '$singleName' up to root directory")
+                c.promoted++
+                if (hasHidden) {
+                    log("  ⏩ [Preview] Would keep '${d.name}' (contains hidden items)")
+                } else {
+                    actions.add(
+                        UntangleAction(
+                            ActionType.DELETE_EMPTY_FOLDER,
+                            d.absolutePath,
+                            "",
+                            d.name,
+                            "Delete empty container directory: ${d.name}"
+                        )
+                    )
+                    log("  ⏩ [Preview] Would delete redundant parent container '${d.name}'")
+                    c.deleted++
+                }
+                return
+            }
+
+            val item = singleItem ?: return
+            try {
+                if (!item.canRead() || !rootDir.canWrite()) {
+                    log("  ❌ Failed to move file '${item.name}': Access denied")
+                    return
+                }
+                val uniqueDest = findUniqueFile(rootDir, item.name)
+                actions.add(
+                    UntangleAction(
+                        ActionType.PROMOTE_SINGLE_FILE,
+                        item.absolutePath,
+                        uniqueDest.absolutePath,
+                        d.name,
+                        "Move single file '${item.name}' up to root folder '${rootDir.name}/'"
+                    )
+                )
+                if (item.renameTo(uniqueDest)) {
+                    log("  ✨ Successfully moved single file: ${item.name} up to root directory")
+                    c.promoted++
+                    actions.add(
+                        UntangleAction(
+                            ActionType.DELETE_EMPTY_FOLDER,
+                            d.absolutePath,
+                            "",
+                            d.name,
+                            "Delete empty container directory: ${d.name}"
+                        )
+                    )
+                    try {
+                        if (d.delete()) {
+                            log("  🗑 Deleted empty parent container '${d.name}'")
+                            c.deleted++
+                        } else {
+                            log("  ⚠ Could not delete empty parent container '${d.name}'")
+                        }
+                    } catch (ex: Exception) {
+                        log("  ⚠ Error deleting parent container '${d.name}': ${ex.localizedMessage}")
+                    }
+                } else {
+                    log("  ❌ Failed to promote file '${item.name}'")
+                }
+            } catch (e: Exception) {
+                log("  ❌ Error promoting file '${item.name}': ${e.localizedMessage}")
+            }
+        } else if (fileCount == 0 && otherCount == 0) {
+            actions.add(
+                UntangleAction(
+                    ActionType.DELETE_EMPTY_FOLDER,
+                    d.absolutePath,
+                    "",
+                    d.name,
+                    "Delete redundant empty folder: ${d.name}"
+                )
+            )
+            if (isDryRun) {
+                if (hasHidden) {
+                    log("  ⏩ [Preview] Would keep '${d.name}' (contains hidden items)")
+                } else {
+                    log("  ⏩ [Preview] Would delete redundant empty folder '${d.name}'")
+                    c.deleted++
+                }
+            } else {
+                try {
+                    if (d.delete()) {
+                        log("  🗑 Deleted empty folder '${d.name}'")
+                        c.deleted++
+                    } else {
+                        log("  ⚠ Could not delete empty folder '${d.name}'")
+                    }
+                } catch (e: Exception) {
+                    log("  ⚠ Error deleting folder '${d.name}': ${e.localizedMessage}")
+                }
+            }
+        }
     }
 }

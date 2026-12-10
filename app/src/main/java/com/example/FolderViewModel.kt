@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -54,15 +55,18 @@ class FolderViewModel(application: Application) : AndroidViewModel(application) 
     )
     val targetPath: StateFlow<String> = _targetPath.asStateFlow()
 
-    private val _isDryRun = MutableStateFlow(
-        sharedPrefs.getBoolean("is_dry_run", true)
-    )
-    val isDryRun: StateFlow<Boolean> = _isDryRun.asStateFlow()
-
     private val _safePreviewSetting = MutableStateFlow(
         sharedPrefs.getBoolean("safe_preview_setting", true)
     )
     val safePreviewSetting: StateFlow<Boolean> = _safePreviewSetting.asStateFlow()
+
+    private val _isDryRun = MutableStateFlow(
+        _safePreviewSetting.value && sharedPrefs.getBoolean("is_dry_run", true)
+    )
+    val isDryRun: StateFlow<Boolean> = _isDryRun.asStateFlow()
+
+    private val _runIsPreview = MutableStateFlow(true)
+    val runIsPreview: StateFlow<Boolean> = _runIsPreview.asStateFlow()
 
     private val _previewCompleted = MutableStateFlow(false)
     val previewCompleted: StateFlow<Boolean> = _previewCompleted.asStateFlow()
@@ -143,6 +147,7 @@ class FolderViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             _isDryRun.value = true
         }
+        sharedPrefs.edit().putBoolean("is_dry_run", _isDryRun.value).apply()
     }
 
     fun toggleSystemPicker(value: Boolean) {
@@ -180,32 +185,52 @@ class FolderViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val path = _targetPath.value
 
+            _runIsPreview.value = dryRun
             _logs.value = listOf("Initializing untangling process on: $path...")
             _actions.value = emptyList()
             _summary.value = null
 
-            val result = withContext(Dispatchers.IO) {
-                UntanglerEngine.process(
-                    targetPath = path,
-                    isDryRun = dryRun,
-                    onProgress = { current, total, folderName ->
-                        _progress.value = ProcessingProgress(current, total, folderName)
-                    },
-                    onLog = { newLog ->
-                        _logs.value = _logs.value + newLog
-                    }
-                )
+            val pending = ArrayList<String>()
+            var lastFlush = 0L
+            fun flushLogs(force: Boolean) {
+                val batch = synchronized(pending) {
+                    val now = System.nanoTime()
+                    if (pending.isEmpty() || (!force && now - lastFlush < 150_000_000L)) return
+                    lastFlush = now
+                    val copy = ArrayList(pending)
+                    pending.clear()
+                    copy
+                }
+                _logs.value = _logs.value + batch
             }
 
-            _logs.value = result.logs
-            _actions.value = result.actions
-            _summary.value = result
-            _progress.value = null
-            _isRunning.value = false
-            if (dryRun) {
-                _previewCompleted.value = true
-            } else {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    UntanglerEngine.process(
+                        targetPath = path,
+                        isDryRun = dryRun,
+                        onProgress = { current, total, folderName ->
+                            _progress.value = ProcessingProgress(current, total, folderName)
+                        },
+                        onLog = { newLog ->
+                            synchronized(pending) { pending.add(newLog) }
+                            flushLogs(false)
+                        }
+                    )
+                }
+                _logs.value = result.logs
+                _actions.value = result.actions
+                _summary.value = result
+                _previewCompleted.value = dryRun
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                flushLogs(true)
+                _logs.value = _logs.value + "❌ ERROR: ${e.localizedMessage ?: e.javaClass.simpleName}"
                 _previewCompleted.value = false
+            } finally {
+                _progress.value = null
+                _isRunning.value = false
             }
         }
     }
